@@ -1,0 +1,82 @@
+#!/bin/sh
+# Launch OpenLiteSpeed in the foreground for Docker.
+#
+# Two jobs:
+#   1. Inject WORDPRESS_* env vars into the LSPHP extProcessor config (OLS does
+#      not inherit the container env into LSAPI subprocesses by default).
+#   2. Start OLS and tail its logs so PID 1 stays alive and SIGTERM propagates.
+
+set -eu
+
+LSWS=/usr/local/lsws
+LOG_ERR="${LSWS}/logs/error.log"
+LOG_ACC="${LSWS}/logs/access.log"
+TPL="${LSWS}/conf/httpd_config.tpl"
+CFG="${LSWS}/conf/httpd_config.conf"
+MARKER="### WP_OLS_ENV_INJECT ###"
+
+# --- Render httpd_config.conf from the template, injecting env lines ---
+if [ -f "${TPL}" ]; then
+	env_block=$(
+		# List every WORDPRESS_* env var and emit one `env VAR=VALUE` line per var.
+		# OLS does NOT strip surrounding quotes, so we emit the raw value. Values
+		# with newlines would break the config parser, but env vars cannot carry
+		# newlines through docker/compose in practice.
+		env | awk -F= '
+			/^WORDPRESS_/ {
+				name = $1
+				value = substr($0, index($0, "=") + 1)
+				printf "  env                     %s=%s\n", name, value
+			}
+		'
+	)
+
+	# Write env_block to a temp file so we can splice it in cleanly via awk
+	tmp_env_file=$(mktemp)
+	printf "%s\n" "${env_block}" > "${tmp_env_file}"
+
+	awk -v marker="${MARKER}" -v envfile="${tmp_env_file}" '
+		index($0, marker) {
+			while ((getline line < envfile) > 0) print line
+			close(envfile)
+			next
+		}
+		{ print }
+	' "${TPL}" > "${CFG}"
+
+	rm -f "${tmp_env_file}"
+fi
+
+# --- Prepare runtime dirs & log files ---
+mkdir -p "${LSWS}/logs" /tmp/lshttpd /tmp/lshttpd/swap
+: > "${LOG_ERR}" 2>/dev/null || true
+: > "${LOG_ACC}" 2>/dev/null || true
+chown -R www-data:www-data /tmp/lshttpd 2>/dev/null || true
+
+shutdown() {
+	"${LSWS}/bin/lswsctrl" stop >/dev/null 2>&1 || true
+	exit 0
+}
+trap shutdown TERM INT
+
+# --- Optional in-container WP-Cron tick -----------------------------------
+# When WORDPRESS_CRON_INTERVAL is set to a positive integer (seconds), spawn
+# a background loop that runs wp-cron.php as www-data on that interval. This
+# is the standard "real cron" replacement for WordPress's pseudo-cron (which
+# only fires on visitor page loads and silently lags on low-traffic sites).
+# To also suppress pseudo-cron, add:
+#   WORDPRESS_CONFIG_EXTRA: "define('DISABLE_WP_CRON', true);"
+if [ -n "${WORDPRESS_CRON_INTERVAL:-}" ] \
+	&& [ "${WORDPRESS_CRON_INTERVAL}" -gt 0 ] 2>/dev/null; then
+	(
+		while sleep "${WORDPRESS_CRON_INTERVAL}"; do
+			[ -f /var/www/html/wp-cron.php ] || continue
+			runuser -u www-data -- php /var/www/html/wp-cron.php >/dev/null 2>&1 || true
+		done
+	) &
+fi
+
+"${LSWS}/bin/lswsctrl" start
+
+# Stream both logs to container stdout. -F re-opens on rotation.
+exec tail -n 0 -F "${LOG_ERR}" "${LOG_ACC}"

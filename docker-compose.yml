@@ -1,0 +1,59 @@
+# Local test stack for andrewshell/wp-ols.
+#
+# Build locally first:
+#   ./build.sh --local      # produces andrewshell/wp-ols:test
+#
+# Then:
+#   docker compose up
+#   open http://localhost:8088
+#
+# To test against a published tag instead, export WP_OLS_IMAGE before `up`:
+#   WP_OLS_IMAGE=andrewshell/wp-ols:latest docker compose up
+
+services:
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes:
+      - db_data:/var/lib/mysql
+
+  wp:
+    image: ${WP_OLS_IMAGE:-andrewshell/wp-ols:test}
+    restart: unless-stopped
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "8088:80"
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_CRON_INTERVAL: "60"
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_REDIS_HOST', 'redis');
+        define('WP_REDIS_PORT', 6379);
+        define('WP_REDIS_DATABASE', 0);
+        define('WP_REDIS_TIMEOUT', 1);
+        define('WP_REDIS_READ_TIMEOUT', 1);
+        define('WP_CACHE_KEY_SALT', 'wp-ols-test');
+      # Uncomment to turn on WP debug logging in this stack:
+      # WORDPRESS_DEBUG: "1"
+    volumes:
+      - wp_data:/var/www/html
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # No port published — only reachable on the compose network from wp.
+
+volumes:
+  db_data:
+  wp_data:

@@ -1,0 +1,146 @@
+# andrewshell/wp-ols — WordPress on OpenLiteSpeed (drop-in replacement for wordpress:latest)
+#
+# Based on the upstream docker-library/wordpress Apache variant, with Apache+mod_php
+# swapped for OpenLiteSpeed + LSPHP 8.4 (LSAPI). Environment variables, volume path,
+# entrypoint behavior, .htaccess handling, and exposed port 80 are identical.
+
+FROM debian:trixie-slim
+
+# WordPress — kept in lockstep with the current docker-library/wordpress "latest" tag
+ENV WORDPRESS_VERSION=7.0.1
+ENV WORDPRESS_SHA1=716e3fe4cd995cac435dbd573415b94f85da956d
+
+# OpenLiteSpeed's LSPHP installs outside the normal $PATH; surface its CLI binary here
+ENV PATH="/usr/local/lsws/lsphp84/bin:${PATH}"
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LSWS_HOME=/usr/local/lsws
+
+# --- Base system packages --------------------------------------------------
+# ghostscript + libheif plugins match the image-handling support in the upstream
+# wordpress Apache image (PDF previews, AV1/HEVC image encoding).
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends \
+		ca-certificates \
+		curl \
+		wget \
+		gnupg \
+		tar \
+		xz-utils \
+		procps \
+		tzdata \
+		less \
+		ghostscript \
+		libheif-plugin-aomenc \
+		libheif-plugin-x265 \
+	; \
+	rm -rf /var/lib/apt/lists/*
+
+# --- Add LiteSpeed apt repo -----------------------------------------------
+# NOTE: LiteSpeed's enable_lst_debian_repo.sh hasn't been updated for Debian
+# trixie (VERSION_ID=13) yet, so we register the key and source list manually.
+# The trixie dist does exist at https://rpms.litespeedtech.com/debian/dists/trixie/.
+RUN set -eux; \
+	wget -qO /etc/apt/trusted.gpg.d/lst_debian_repo.gpg https://rpms.litespeedtech.com/debian/lst_debian_repo.gpg; \
+	wget -qO /etc/apt/trusted.gpg.d/lst_repo.gpg        https://rpms.litespeedtech.com/debian/lst_repo.gpg; \
+	echo "deb https://rpms.litespeedtech.com/debian/ trixie main" > /etc/apt/sources.list.d/lst_debian_repo.list
+
+# --- Install OpenLiteSpeed + LSPHP 8.4 ------------------------------------
+# lsphp84-common bundles mbstring/xml/exif/bcmath/zip/gd; individual packages
+# pinned below match the extension coverage of the upstream wordpress image:
+#   bcmath, exif, gd, intl, mysqli, zip, imagick, opcache, curl, mbstring
+# Plus redis + igbinary for using Redis as a WordPress object cache (e.g. via
+# the Redis Object Cache plugin) — not in the upstream image.
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends \
+		openlitespeed \
+		lsphp84 \
+		lsphp84-common \
+		lsphp84-mysql \
+		lsphp84-curl \
+		lsphp84-intl \
+		lsphp84-opcache \
+		lsphp84-imagick \
+		lsphp84-redis \
+		lsphp84-igbinary \
+	; \
+	rm -rf /var/lib/apt/lists/*; \
+	rm -rf /usr/local/lsws/Example
+
+# Expose LSPHP's CLI as /usr/local/bin/php so tooling (and the entrypoint's
+# salt-generation awk/sha1sum pipeline) can find PHP.
+RUN ln -sfT /usr/local/lsws/lsphp84/bin/php /usr/local/bin/php
+
+# --- PHP ini drop-ins (match upstream settings) ---------------------------
+# LSPHP 8.4 scans /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/ for
+# additional .ini files (same dir for both the LSAPI and CLI SAPIs).
+COPY php/opcache-recommended.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-opcache-recommended.ini
+COPY php/error-logging.ini       /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-error-logging.ini
+RUN php --version; php -r 'echo ini_get("opcache.memory_consumption"), PHP_EOL;'
+
+# --- OpenLiteSpeed config -------------------------------------------------
+# Ship the main config as a template; ols-foreground renders it to
+# httpd_config.conf at container start, injecting WORDPRESS_* env vars into
+# the LSPHP extProcessor (OLS does not forward the container env otherwise).
+COPY ols/httpd_config.conf /usr/local/lsws/conf/httpd_config.tpl
+RUN mkdir -p /usr/local/lsws/conf/vhosts/wordpress
+COPY ols/vhost.conf        /usr/local/lsws/conf/vhosts/wordpress/vhost.conf
+
+# www-data exists in the Debian base image already; make LSWS runtime dirs writable by it.
+RUN set -eux; \
+	mkdir -p /usr/local/lsws/logs /usr/local/lsws/cachedata /usr/local/lsws/admin/tmp /tmp/lshttpd /tmp/lshttpd/swap; \
+	chown -R www-data:www-data \
+		/usr/local/lsws/logs \
+		/usr/local/lsws/cachedata \
+		/usr/local/lsws/admin/tmp \
+		/usr/local/lsws/conf \
+		/tmp/lshttpd
+
+# --- WordPress install image (source of truth copied to /var/www/html on first boot) ---
+WORKDIR /usr/src
+RUN set -eux; \
+	curl -o wordpress.tar.gz -fL "https://wordpress.org/wordpress-${WORDPRESS_VERSION}.tar.gz"; \
+	echo "${WORDPRESS_SHA1} *wordpress.tar.gz" | sha1sum -c -; \
+	tar -xzf wordpress.tar.gz -C /usr/src/; \
+	rm wordpress.tar.gz; \
+	[ ! -e /usr/src/wordpress/.htaccess ]; \
+	# Same rewrite block the upstream image writes. OLS reads this via autoLoadHtaccess.
+	{ \
+		echo '# BEGIN WordPress'; \
+		echo ''; \
+		echo 'RewriteEngine On'; \
+		echo 'RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]'; \
+		echo 'RewriteBase /'; \
+		echo 'RewriteRule ^index\.php$ - [L]'; \
+		echo 'RewriteCond %{REQUEST_FILENAME} !-f'; \
+		echo 'RewriteCond %{REQUEST_FILENAME} !-d'; \
+		echo 'RewriteRule . /index.php [L]'; \
+		echo ''; \
+		echo '# END WordPress'; \
+	} > /usr/src/wordpress/.htaccess; \
+	chown -R www-data:www-data /usr/src/wordpress; \
+	mkdir -p /var/www/html; \
+	(cd /var/www/html; \
+		mkdir -p wp-content; \
+		for dir in /usr/src/wordpress/wp-content/*/ cache; do \
+			dir="$(basename "${dir%/}")"; \
+			mkdir -p "wp-content/$dir"; \
+		done; \
+		chown -R www-data:www-data wp-content; \
+		chmod -R 1777 wp-content)
+
+COPY --chown=www-data:www-data wp-config-docker.php /usr/src/wordpress/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY ols-foreground       /usr/local/bin/ols-foreground
+RUN set -eux; \
+	chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/ols-foreground; \
+	ln -sfT docker-entrypoint.sh /usr/local/bin/docker-ensure-installed.sh
+
+VOLUME /var/www/html
+WORKDIR /var/www/html
+
+EXPOSE 80
+
+ENTRYPOINT ["docker-entrypoint.sh"]
+CMD ["ols-foreground"]
