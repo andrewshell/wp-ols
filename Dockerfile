@@ -3,12 +3,19 @@
 # Based on the upstream docker-library/wordpress Apache variant, with Apache+mod_php
 # swapped for OpenLiteSpeed + LSPHP 8.4 (LSAPI). Environment variables, volume path,
 # entrypoint behavior, .htaccess handling, and exposed port 80 are identical.
+#
+# Two images are built from this file (see build.sh):
+#   --target server  → andrewshell/wp-ols:latest      (drop-in for wordpress:latest)
+#   --target cli     → andrewshell/wp-ols:cli         (drop-in for wordpress:cli)
+# Both descend from the shared "lsphp" stage, so the CLI runs WordPress on exactly
+# the same PHP build, ini drop-ins and extension set as the web container.
+# Upstream's wordpress:cli is stock php-alpine and differs in ways that show up
+# in practice: no phpredis/igbinary (the Redis Object Cache drop-in silently
+# falls back to the Predis userland client, so CLI and web read/write the object
+# cache through different clients), a different gd/imagick build, and www-data at
+# uid 82 instead of Debian's 33 (hence the `user: "33:33"` override it needs).
 
-FROM debian:trixie-slim
-
-# WordPress — kept in lockstep with the current docker-library/wordpress "latest" tag
-ENV WORDPRESS_VERSION=7.0.1
-ENV WORDPRESS_SHA1=716e3fe4cd995cac435dbd573415b94f85da956d
+FROM debian:trixie-slim AS lsphp
 
 # OpenLiteSpeed's LSPHP installs outside the normal $PATH; surface its CLI binary here
 ENV PATH="/usr/local/lsws/lsphp84/bin:${PATH}"
@@ -45,16 +52,17 @@ RUN set -eux; \
 	wget -qO /etc/apt/trusted.gpg.d/lst_repo.gpg        https://rpms.litespeedtech.com/debian/lst_repo.gpg; \
 	echo "deb https://rpms.litespeedtech.com/debian/ trixie main" > /etc/apt/sources.list.d/lst_debian_repo.list
 
-# --- Install OpenLiteSpeed + LSPHP 8.4 ------------------------------------
+# --- Install LSPHP 8.4 ----------------------------------------------------
 # lsphp84-common bundles mbstring/xml/exif/bcmath/zip/gd; individual packages
 # pinned below match the extension coverage of the upstream wordpress image:
 #   bcmath, exif, gd, intl, mysqli, zip, imagick, opcache, curl, mbstring
 # Plus redis + igbinary for using Redis as a WordPress object cache (e.g. via
 # the Redis Object Cache plugin) — not in the upstream image.
+# The openlitespeed server package itself is installed in the "server" stage;
+# lsphp84 does not depend on it, so the cli image carries PHP without the server.
 RUN set -eux; \
 	apt-get update; \
 	apt-get install -y --no-install-recommends \
-		openlitespeed \
 		lsphp84 \
 		lsphp84-common \
 		lsphp84-mysql \
@@ -65,8 +73,7 @@ RUN set -eux; \
 		lsphp84-redis \
 		lsphp84-igbinary \
 	; \
-	rm -rf /var/lib/apt/lists/*; \
-	rm -rf /usr/local/lsws/Example
+	rm -rf /var/lib/apt/lists/*
 
 # Expose LSPHP's CLI as /usr/local/bin/php so tooling (and the entrypoint's
 # salt-generation awk/sha1sum pipeline) can find PHP.
@@ -75,9 +82,79 @@ RUN ln -sfT /usr/local/lsws/lsphp84/bin/php /usr/local/bin/php
 # --- PHP ini drop-ins (match upstream settings) ---------------------------
 # LSPHP 8.4 scans /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/ for
 # additional .ini files (same dir for both the LSAPI and CLI SAPIs).
+# The opcache sizing drop-in is inert for the CLI SAPI (opcache.enable_cli
+# defaults to 0), so both stages can share it.
 COPY php/opcache-recommended.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-opcache-recommended.ini
 COPY php/error-logging.ini       /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-error-logging.ini
 RUN php --version; php -r 'echo ini_get("opcache.memory_consumption"), PHP_EOL;'
+
+
+# ==========================================================================
+# cli — andrewshell/wp-ols:cli (drop-in for wordpress:cli, on LSPHP 8.4)
+# ==========================================================================
+# Forked from docker-library/wordpress cli/php8.4/alpine/Dockerfile; same
+# wp-cli version, same GPG + SHA512 verification, same entrypoint contract.
+FROM lsphp AS cli
+
+# mariadb-client backs `wp db export` / `wp db import` / `wp db cli`
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends default-mysql-client; \
+	rm -rf /var/lib/apt/lists/*
+
+# https://make.wordpress.org/cli/2018/05/31/gpg-signature-change/
+# pub   rsa2048 2018-05-31 [SC]
+#       63AF 7AA1 5067 C056 16FD  DD88 A3A2 E8F2 26F0 BC06
+# uid           [ unknown] WP-CLI Releases <releases@wp-cli.org>
+ENV WORDPRESS_CLI_GPG_KEY=63AF7AA15067C05616FDDD88A3A2E8F226F0BC06
+ENV WORDPRESS_CLI_VERSION=2.12.0
+ENV WORDPRESS_CLI_SHA512=be928f6b8ca1e8dfb9d2f4b75a13aa4aee0896f8a9a0a1c45cd5d2c98605e6172e6d014dda2e27f88c98befc16c040cbb2bd1bfa121510ea5cdf5f6a30fe8832
+
+RUN set -eux; \
+	curl -o /usr/local/bin/wp.gpg -fL "https://github.com/wp-cli/wp-cli/releases/download/v${WORDPRESS_CLI_VERSION}/wp-cli-${WORDPRESS_CLI_VERSION}.phar.gpg"; \
+	GNUPGHOME="$(mktemp -d)"; export GNUPGHOME; \
+	gpg --batch --keyserver keyserver.ubuntu.com --recv-keys "$WORDPRESS_CLI_GPG_KEY"; \
+	gpg --batch --decrypt --output /usr/local/bin/wp /usr/local/bin/wp.gpg; \
+	gpgconf --kill all; \
+	rm -rf "$GNUPGHOME" /usr/local/bin/wp.gpg; unset GNUPGHOME; \
+	echo "${WORDPRESS_CLI_SHA512} */usr/local/bin/wp" | sha512sum -c -; \
+	chmod +x /usr/local/bin/wp; \
+	wp --allow-root --version
+
+# wp-cli caches downloaded plugins/themes/core under $HOME, but www-data's home
+# (/var/www) is root-owned — point it somewhere writable so `wp plugin install`
+# works without a bind-mounted home.
+ENV WP_CLI_CACHE_DIR=/tmp/wp-cli-cache
+RUN set -eux; \
+	mkdir -p /var/www/html /tmp/wp-cli-cache; \
+	chown -R www-data:www-data /var/www/html; \
+	chmod 1777 /tmp/wp-cli-cache
+
+COPY docker-entrypoint-cli.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+VOLUME /var/www/html
+WORKDIR /var/www/html
+
+ENTRYPOINT ["docker-entrypoint.sh"]
+USER www-data
+CMD ["wp", "shell"]
+
+
+# ==========================================================================
+# server — andrewshell/wp-ols:latest (default target)
+# ==========================================================================
+FROM lsphp AS server
+
+# WordPress — kept in lockstep with the current docker-library/wordpress "latest" tag
+ENV WORDPRESS_VERSION=7.0.4
+ENV WORDPRESS_SHA1=02de22cbd115098eafab301de6f3b6b6bb883f4a
+
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends openlitespeed; \
+	rm -rf /var/lib/apt/lists/*; \
+	rm -rf /usr/local/lsws/Example
 
 # --- OpenLiteSpeed config -------------------------------------------------
 # Ship the main config as a template; ols-foreground renders it to

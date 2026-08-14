@@ -2,7 +2,9 @@
 
 WordPress Docker image using **OpenLiteSpeed + LSPHP 8.4** under the hood, built as
 a drop-in replacement for the [official `wordpress`](https://hub.docker.com/_/wordpress)
-image.
+image. A matching [WP-CLI image](#wp-cli-andrewshellwp-olscli) —
+`andrewshell/wp-ols:cli`, built from the same Dockerfile — replaces
+`wordpress:cli`.
 
 ## Drop-in compatibility
 
@@ -33,41 +35,130 @@ your `docker-compose.yml`:
 A ready-to-go `docker-compose.yml` is included in this repo:
 
 ```sh
-./build.sh --local         # build local image andrewshell/wp-ols:test
-docker compose up
-open http://localhost:8088
+./build.sh --local         # builds andrewshell/wp-ols:test and :cli-test
+docker compose up -d
+open http://localhost:8088 # WordPress install screen
+
+# Or install from WP-CLI instead, against the same volume:
+docker compose run --rm wpcli wp core install \
+  --url=http://localhost:8088 --title="wp-ols test" \
+  --admin_user=admin --admin_password=admin \
+  --admin_email=you@example.com --skip-email
+
+docker compose run --rm wpcli plugin list
 ```
 
-To test a published tag instead of the local build:
+To test published tags instead of the local build:
 
 ```sh
-WP_OLS_IMAGE=andrewshell/wp-ols:latest docker compose up
+WP_OLS_IMAGE=andrewshell/wp-ols:latest \
+WP_OLS_CLI_IMAGE=andrewshell/wp-ols:cli \
+  docker compose up
 ```
+
+## WP-CLI (`andrewshell/wp-ols:cli`)
+
+A companion image that runs [WP-CLI](https://wp-cli.org/) on the *same* LSPHP 8.4
+build as the web container. It's a drop-in for `wordpress:cli`, and it exists
+because the upstream CLI image is stock `php-alpine`:
+
+| | `wordpress:cli-php8.4` | `andrewshell/wp-ols:cli` |
+| --- | --- | --- |
+| PHP | php:8.4-alpine | LSPHP 8.4 — same binary as the web container |
+| `redis` / `igbinary` extensions | absent | present — same as the web container |
+| Redis object cache client | Predis (userland fallback) | PhpRedis — same as the web container |
+| `www-data` uid | 82 (needs `user: "33:33"`) | 33 — matches, no override needed |
+
+The upstream image isn't broken here — it runs. But without `phpredis` the
+Redis Object Cache drop-in quietly falls back to Predis, so WP-CLI reaches your
+object cache through a different client than your site does.
+
+Point it at the same volume and give it the same `WORDPRESS_*` environment —
+`wp-config.php` resolves those variables on every WP-CLI run, not just at
+container start, so a CLI container without them falls back to the defaults and
+can't reach your database:
+
+```yaml
+services:
+  wp:
+    image: andrewshell/wp-ols:latest
+    volumes:
+      - wp_data:/var/www/html
+    environment: &wpenv
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+      WORDPRESS_DB_NAME: wordpress
+
+  wpcli:
+    image: andrewshell/wp-ols:cli
+    profiles: [cli]
+    volumes:
+      - wp_data:/var/www/html
+    environment: *wpenv
+    depends_on: [db, wp]
+
+volumes:
+  wp_data:
+```
+
+```sh
+docker compose run --rm wpcli plugin list
+docker compose run --rm wpcli db export -
+docker compose run --rm wpcli wp core update-db   # explicit "wp" works too
+```
+
+The entrypoint prepends `wp` for you when the first argument is a flag or a
+valid subcommand — the same contract as `wordpress:cli`. That check bootstraps
+WordPress, so on a site that isn't installed yet it can't resolve the
+subcommand; write `wp` explicitly there (e.g.
+`docker compose run --rm wpcli wp core install ...`).
 
 ## Why OpenLiteSpeed?
 
-- LSAPI is significantly faster than Apache mod_php for PHP workloads.
-- HTTP/2 + HTTP/3 (QUIC) built in.
+- LSAPI keeps persistent PHP worker processes instead of embedding an
+  interpreter in every Apache child, which generally means lower memory per
+  concurrent request than mod_php. (No benchmark of this image is published
+  here — measure your own workload before treating it as a speed claim.)
+- HTTP/2 support, and HTTP/3 (QUIC) available in the server. The image ships a
+  single plain-HTTP listener on `:80` (see `ols/httpd_config.conf`), so using
+  HTTP/3 means terminating TLS in front of it or supplying your own listener
+  config — it is not on by default.
 - First-class integration with the LiteSpeed Cache plugin (LSCache) —
   install it from the WordPress admin the same way you would any plugin.
-- Drops the `.htaccess` performance penalty of Apache while still reading
-  `.htaccess` files (so all your plugins' rewrite rules keep working).
+- Reads `.htaccess` files (`autoLoadHtaccess 1`), so plugin-generated rewrite
+  rules keep working, without Apache's per-directory `.htaccess` lookup on
+  every request.
 
 ## What's different from the upstream image
 
 | Piece | Upstream `wordpress:latest` | `andrewshell/wp-ols:latest` |
 | --- | --- | --- |
-| Base OS | `php:8.4-apache` (Debian) | `debian:bookworm-slim` |
+| Base image | `php:8.4-apache` (Debian) | `debian:trixie-slim` |
 | Web server | Apache 2.4 + mod_php | OpenLiteSpeed |
 | PHP runtime | mod_php 8.4 | LSPHP 8.4 (LSAPI) |
 | CMD | `apache2-foreground` | `ols-foreground` |
-| WordPress version | 7.0.1 | 7.0.1 |
-| WP SHA1 | `716e3fe4cd…` | `716e3fe4cd…` |
-| PHP extensions | bcmath, exif, gd, intl, mysqli, zip, imagick | same, **plus `redis` + `igbinary`** (for Redis object caching) |
+| WordPress version | 7.0.4 | 7.0.4 |
+| WP SHA1 | `02de22cbd1…` | `02de22cbd1…` |
+| PHP extensions | bcmath, exif, gd, intl, mysqli, zip, imagick, opcache | same, **plus `redis` + `igbinary`** (for Redis object caching) |
+| opcache ini | `opcache-recommended.ini` | same four settings, same values |
 
-Nothing else changes. `wp-config-docker.php` and `docker-entrypoint.sh` are
-forked verbatim from upstream (the entrypoint's CMD detection recognizes
-`ols-foreground` in addition to `apache2*`/`php-fpm`).
+Three files are forked from upstream, and each diff is small enough to state
+exactly:
+
+- **`docker-entrypoint.sh`** — upstream's file plus `ols-foreground` and
+  `openlitespeed` in the CMD-matching line (so the WordPress-copy and
+  `wp-config.php` generation still run for this image's CMD).
+- **`wp-config-docker.php`** — upstream's file plus a seven-line block that
+  auto-defines `DISABLE_WP_CRON` when `WORDPRESS_CRON_INTERVAL` is set (see
+  [WP-Cron](#wp-cron-optional)). With that variable unset — the default — the
+  block is inert and the config behaves exactly like upstream's.
+- **`docker-entrypoint-cli.sh`** (cli image) — upstream's `cli` entrypoint with
+  `bash` instead of `/bin/sh`, since Debian's `sh` is dash and has no
+  `set -o pipefail`. Same auto-`wp`-prefix behavior.
+
+Everything else in the image (`ols-foreground`, the OpenLiteSpeed config
+templates, the `redis`/`igbinary` extensions) is additive.
 
 ## Building locally
 
@@ -76,24 +167,36 @@ forked verbatim from upstream (the entrypoint's CMD detection recognizes
 docker login
 docker buildx create --name wp-ols --use --driver docker-container
 
-# build for local arch and load into docker
+# build both images for the local arch and load them into docker
+# (andrewshell/wp-ols:test and andrewshell/wp-ols:cli-test)
 ./build.sh --local
 
-# run against test compose
-docker run --rm -p 8080:80 andrewshell/wp-ols:test
+# build just one target
+docker buildx build --load --target server --tag andrewshell/wp-ols:test .
+docker buildx build --load --target cli    --tag andrewshell/wp-ols:cli-test .
 ```
+
+The full stack (WordPress + MariaDB + Redis + WP-CLI) is `docker compose up`
+from this repo — see [Quick start](#quick-start).
 
 ## Publishing to Docker Hub
 
-Tags are derived from the WordPress version tracked in the `Dockerfile`
-(`ENV WORDPRESS_VERSION=`), so each release pushes three tags:
+Tags are derived from the versions tracked in the `Dockerfile`
+(`ENV WORDPRESS_VERSION=` and `ENV WORDPRESS_CLI_VERSION=`), so each release
+pushes six tags — three for the web image (`--target server`):
 
 - `andrewshell/wp-ols:latest`
-- `andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.0`
-- `andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.0-php8.4`
+- `andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.0.4`
+- `andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.0.4-php8.4`
+
+...and three for the WP-CLI image (`--target cli`):
+
+- `andrewshell/wp-ols:cli`
+- `andrewshell/wp-ols:cli-php<PHP_VERSION>` — e.g. `cli-php8.4`
+- `andrewshell/wp-ols:cli-<CLI_VERSION>-php<PHP_VERSION>` — e.g. `cli-2.12.0-php8.4`
 
 ```sh
-./build.sh              # multi-arch (amd64+arm64), push all three tags
+./build.sh              # multi-arch (amd64+arm64), push both images
 ```
 
 ## WP-Cron (optional)
@@ -143,5 +246,6 @@ Leave `WORDPRESS_CRON_INTERVAL` unset for full parity with
 
 ## License
 
-MIT — same as upstream `docker-library/wordpress`. This image reuses
-`docker-entrypoint.sh` and `wp-config-docker.php` from that project.
+MIT — same as upstream `docker-library/wordpress`. These images reuse
+`docker-entrypoint.sh` and `wp-config-docker.php` from that project's Apache
+variant, and `docker-entrypoint-cli.sh` from its `cli` variant.
