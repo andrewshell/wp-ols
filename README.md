@@ -21,6 +21,9 @@ Everything that works against `wordpress:latest` works against `andrewshell/wp-o
   WordPress-generated file).
 - Same reverse-proxy HTTPS detection (`HTTP_X_FORWARDED_PROTO`).
 
+One deliberate exception: a few paths upstream serves are denied here — see
+[Security hardening](#security-hardening). `xmlrpc.php` is not among them.
+
 To swap an existing Apache-based WordPress container, change just one line in
 your `docker-compose.yml`:
 
@@ -159,6 +162,52 @@ exactly:
 
 Everything else in the image (`ols-foreground`, the OpenLiteSpeed config
 templates, the `redis`/`igbinary` extensions) is additive.
+
+The one place this image intentionally serves *less* than upstream is the
+hardening rules below.
+
+## Security hardening
+
+`ols/vhost.conf` denies a few paths that upstream `wordpress:latest` serves.
+These live in the web server because nothing inside WordPress can close them —
+by the time PHP runs, the request has already been handled.
+
+| Path | Why |
+| --- | --- |
+| `wp-content/uploads/**.php`, `.phtml`, `.phar` | The standard post-upload RCE path: a plugin flaw that lets an attacker write into `uploads` otherwise becomes remote code execution. |
+| `readme.html`, `license.txt` | Both name the exact WordPress release. |
+| `**/*.log` | `WP_DEBUG_LOG` writes `wp-content/debug.log`, world-readable by default. |
+| `**/.git/`, `.svn/`, `.hg/` | `.git/config` leaks remote URLs and credentials; `.git/` often exposes full source history. |
+| `wp-config.php`, `.htaccess` | Pre-existing denies. |
+
+Verified against a live install: the paths above return `403`, while
+`wp-content/uploads/photo.jpg`, `/`, and `wp-login.php` return `200`.
+
+**`xmlrpc.php` is deliberately left open** — Jetpack and the WordPress mobile
+apps require it (a `POST` returns a normal XML-RPC response; a `GET` returns
+`405`, which is WordPress's own behavior). To block it anyway, add a deny to
+the `.htaccess` in your volume rather than patching the image.
+
+There is no blanket dotfile deny on purpose: it would break
+`/.well-known/acme-challenge/`, so a future move of TLS termination onto this
+container would silently break certificate renewal.
+
+Left to other layers, because they need context the image doesn't have: 2FA,
+login rate limiting, audit logging and malware scanning (plugins); WAF rules,
+bot filtering and TLS (your reverse proxy or CDN). Also worth adding to your
+compose file, at no cost:
+
+```yaml
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+```
+
+Note that WordPress core, plugins and themes are all owned by `www-data`, the
+same user PHP runs as — so a PHP-level compromise can rewrite them. That
+matches upstream, and changing it would disable admin-side plugin installs and
+auto-updates.
 
 ## Building locally
 
