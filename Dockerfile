@@ -86,7 +86,17 @@ RUN ln -sfT /usr/local/lsws/lsphp84/bin/php /usr/local/bin/php
 # defaults to 0), so both stages can share it.
 COPY php/opcache-recommended.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-opcache-recommended.ini
 COPY php/error-logging.ini       /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-error-logging.ini
+COPY php/session-upload-progress.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-session-upload-progress.ini
 RUN php --version; php -r 'echo ini_get("opcache.memory_consumption"), PHP_EOL;'
+
+# Refuse to build on a PHP with known unauthenticated RCEs. 80427 = 8.4.27,
+# the first release fixing PHP2Shell (CVE-2026-109618 / CVE-2026-109619).
+# Raise it when the next critical PHP advisory lands. A stale apt layer cache
+# can hand back an old lsphp84, so rebuild with --no-cache --pull if this trips.
+ARG PHP_MIN_VERSION_ID=80427
+RUN set -eux; \
+	php -r 'if (PHP_VERSION_ID < (int) getenv("PHP_MIN_VERSION_ID")) { fwrite(STDERR, "LSPHP " . PHP_VERSION . " is below the required minimum (PHP_VERSION_ID " . getenv("PHP_MIN_VERSION_ID") . ")\n"); exit(1); }'; \
+	php -r 'echo "session.upload_progress.enabled=", var_export((bool) ini_get("session.upload_progress.enabled"), true), PHP_EOL;'
 
 
 # ==========================================================================
@@ -147,8 +157,8 @@ CMD ["wp", "shell"]
 FROM lsphp AS server
 
 # WordPress — kept in lockstep with the current docker-library/wordpress "latest" tag
-ENV WORDPRESS_VERSION=7.0.4
-ENV WORDPRESS_SHA1=02de22cbd115098eafab301de6f3b6b6bb883f4a
+ENV WORDPRESS_VERSION=7.1.3
+ENV WORDPRESS_SHA1=491a78c7676b15dffcc69130c6054b8f49228a91
 
 RUN set -eux; \
 	apt-get update; \

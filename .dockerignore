@@ -4,5 +4,6 @@
 .DS_Store
 README.md
 build.sh
+check-lsphp.sh
 docker-compose.yml
 *.md

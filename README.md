@@ -141,8 +141,8 @@ subcommand; write `wp` explicitly there (e.g.
 | Web server | Apache 2.4 + mod_php | OpenLiteSpeed |
 | PHP runtime | mod_php 8.4 | LSPHP 8.4 (LSAPI) |
 | CMD | `apache2-foreground` | `ols-foreground` |
-| WordPress version | 7.0.4 | 7.0.4 |
-| WP SHA1 | `02de22cbd1…` | `02de22cbd1…` |
+| WordPress version | 7.1.3 | 7.1.3 |
+| WP SHA1 | `491a78c767…` | `491a78c767…` |
 | PHP extensions | bcmath, exif, gd, intl, mysqli, zip, imagick, opcache | same, **plus `redis` + `igbinary`** (for Redis object caching) |
 | opcache ini | `opcache-recommended.ini` | same four settings, same values |
 
@@ -192,6 +192,18 @@ There is no blanket dotfile deny on purpose: it would break
 `/.well-known/acme-challenge/`, so a future move of TLS termination onto this
 container would silently break certificate renewal.
 
+### PHP2Shell (CVE-2026-109618 / CVE-2026-109619)
+
+- The build fails if LSPHP is older than 8.4.27, the first fixed 8.4 release
+  (`ARG PHP_MIN_VERSION_ID` in the `Dockerfile`). If it trips on a stale apt
+  layer, rebuild with `--no-cache --pull`. `./check-lsphp.sh [--watch SECONDS]`
+  reports whether LiteSpeed's repo has a build that clears it yet.
+- `session.upload_progress.enabled = 0` closes one confirmed exploit path;
+  WordPress doesn't use the feature.
+- lsphp runs with no address-space rlimit (`memSoftLimit`/`memHardLimit 0`),
+  since a hard rlimit produces the allocation failures the exploits depend on.
+  Cap memory with the container's `mem_limit` instead.
+
 Left to other layers, because they need context the image doesn't have: 2FA,
 login rate limiting, audit logging and malware scanning (plugins); WAF rules,
 bot filtering and TLS (your reverse proxy or CDN). Also worth adding to your
@@ -235,8 +247,8 @@ Tags are derived from the versions tracked in the `Dockerfile`
 pushes six tags — three for the web image (`--target server`):
 
 - `andrewshell/wp-ols:latest`
-- `andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.0.4`
-- `andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.0.4-php8.4`
+- `andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.1.3`
+- `andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.1.3-php8.4`
 
 ...and three for the WP-CLI image (`--target cli`):
 

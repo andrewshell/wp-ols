@@ -3,8 +3,8 @@
 #
 # Tag scheme (matches WP version tracked in the Dockerfile):
 #   andrewshell/wp-ols:latest
-#   andrewshell/wp-ols:<WP_VERSION>               e.g. 7.0.4
-#   andrewshell/wp-ols:<WP_VERSION>-php<PHP>      e.g. 7.0.4-php8.4
+#   andrewshell/wp-ols:<WP_VERSION>               e.g. 7.1.3
+#   andrewshell/wp-ols:<WP_VERSION>-php<PHP>      e.g. 7.1.3-php8.4
 #
 # ...and the wp-cli companion image (built from the same Dockerfile's "cli" target):
 #   andrewshell/wp-ols:cli
