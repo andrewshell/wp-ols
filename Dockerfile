@@ -1,12 +1,12 @@
-# andrewshell/wp-ols — WordPress on OpenLiteSpeed (drop-in replacement for wordpress:latest)
+# ghcr.io/andrewshell/wp-ols — WordPress on OpenLiteSpeed (drop-in replacement for wordpress:latest)
 #
 # Based on the upstream docker-library/wordpress Apache variant, with Apache+mod_php
-# swapped for OpenLiteSpeed + LSPHP 8.4 (LSAPI). Environment variables, volume path,
+# swapped for OpenLiteSpeed + LSPHP 8.5 (LSAPI). Environment variables, volume path,
 # entrypoint behavior, .htaccess handling, and exposed port 80 are identical.
 #
 # Two images are built from this file (see build.sh):
-#   --target server  → andrewshell/wp-ols:latest      (drop-in for wordpress:latest)
-#   --target cli     → andrewshell/wp-ols:cli         (drop-in for wordpress:cli)
+#   --target server  → ghcr.io/andrewshell/wp-ols:latest      (drop-in for wordpress:latest)
+#   --target cli     → ghcr.io/andrewshell/wp-ols:cli         (drop-in for wordpress:cli)
 # Both descend from the shared "lsphp" stage, so the CLI runs WordPress on exactly
 # the same PHP build, ini drop-ins and extension set as the web container.
 # Upstream's wordpress:cli is stock php-alpine and differs in ways that show up
@@ -17,8 +17,11 @@
 
 FROM debian:trixie-slim AS lsphp
 
+# Links the ghcr.io package to its GitHub repo; inherited by both images.
+LABEL org.opencontainers.image.source="https://github.com/andrewshell/wp-ols"
+
 # OpenLiteSpeed's LSPHP installs outside the normal $PATH; surface its CLI binary here
-ENV PATH="/usr/local/lsws/lsphp84/bin:${PATH}"
+ENV PATH="/usr/local/lsws/lsphp85/bin:${PATH}"
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LSWS_HOME=/usr/local/lsws
 
@@ -52,57 +55,57 @@ RUN set -eux; \
 	wget -qO /etc/apt/trusted.gpg.d/lst_repo.gpg        https://rpms.litespeedtech.com/debian/lst_repo.gpg; \
 	echo "deb https://rpms.litespeedtech.com/debian/ trixie main" > /etc/apt/sources.list.d/lst_debian_repo.list
 
-# --- Install LSPHP 8.4 ----------------------------------------------------
-# lsphp84-common bundles mbstring/xml/exif/bcmath/zip/gd; individual packages
+# --- Install LSPHP 8.5 ----------------------------------------------------
+# lsphp85-common bundles mbstring/xml/exif/bcmath/zip/gd; individual packages
 # pinned below match the extension coverage of the upstream wordpress image:
-#   bcmath, exif, gd, intl, mysqli, zip, imagick, opcache, curl, mbstring
+#   bcmath, exif, gd, intl, mysqli, zip, imagick, curl, mbstring
+# opcache has no package of its own: since PHP 8.5 it is compiled into PHP.
 # Plus redis + igbinary for using Redis as a WordPress object cache (e.g. via
 # the Redis Object Cache plugin) — not in the upstream image.
 # The openlitespeed server package itself is installed in the "server" stage;
-# lsphp84 does not depend on it, so the cli image carries PHP without the server.
+# lsphp85 does not depend on it, so the cli image carries PHP without the server.
 RUN set -eux; \
 	apt-get update; \
 	apt-get install -y --no-install-recommends \
-		lsphp84 \
-		lsphp84-common \
-		lsphp84-mysql \
-		lsphp84-curl \
-		lsphp84-intl \
-		lsphp84-opcache \
-		lsphp84-imagick \
-		lsphp84-redis \
-		lsphp84-igbinary \
+		lsphp85 \
+		lsphp85-common \
+		lsphp85-mysql \
+		lsphp85-curl \
+		lsphp85-intl \
+		lsphp85-imagick \
+		lsphp85-redis \
+		lsphp85-igbinary \
 	; \
 	rm -rf /var/lib/apt/lists/*
 
 # Expose LSPHP's CLI as /usr/local/bin/php so tooling (and the entrypoint's
 # salt-generation awk/sha1sum pipeline) can find PHP.
-RUN ln -sfT /usr/local/lsws/lsphp84/bin/php /usr/local/bin/php
+RUN ln -sfT /usr/local/lsws/lsphp85/bin/php /usr/local/bin/php
 
 # --- PHP ini drop-ins (match upstream settings) ---------------------------
-# LSPHP 8.4 scans /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/ for
+# LSPHP 8.5 scans /usr/local/lsws/lsphp85/etc/php/8.5/mods-available/ for
 # additional .ini files (same dir for both the LSAPI and CLI SAPIs).
 # The opcache sizing drop-in is inert for the CLI SAPI (opcache.enable_cli
 # defaults to 0), so both stages can share it.
-COPY php/opcache-recommended.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-opcache-recommended.ini
-COPY php/error-logging.ini       /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-error-logging.ini
-COPY php/session-upload-progress.ini /usr/local/lsws/lsphp84/etc/php/8.4/mods-available/zz-session-upload-progress.ini
+COPY php/opcache-recommended.ini /usr/local/lsws/lsphp85/etc/php/8.5/mods-available/zz-opcache-recommended.ini
+COPY php/error-logging.ini       /usr/local/lsws/lsphp85/etc/php/8.5/mods-available/zz-error-logging.ini
+COPY php/session-upload-progress.ini /usr/local/lsws/lsphp85/etc/php/8.5/mods-available/zz-session-upload-progress.ini
 RUN php --version; php -r 'echo ini_get("opcache.memory_consumption"), PHP_EOL;'
 
-# Refuse to build on a PHP with known unauthenticated RCEs. 80427 = 8.4.27,
-# the first release fixing PHP2Shell (CVE-2026-109618 / CVE-2026-109619).
+# Refuse to build on a PHP with known unauthenticated RCEs. 80512 = 8.5.12,
+# the first 8.5 release fixing PHP2Shell (CVE-2026-109618 / CVE-2026-109619).
 # Raise it when the next critical PHP advisory lands. A stale apt layer cache
-# can hand back an old lsphp84, so rebuild with --no-cache --pull if this trips.
-ARG PHP_MIN_VERSION_ID=80427
+# can hand back an old lsphp85, so rebuild with --no-cache --pull if this trips.
+ARG PHP_MIN_VERSION_ID=80512
 RUN set -eux; \
 	php -r 'if (PHP_VERSION_ID < (int) getenv("PHP_MIN_VERSION_ID")) { fwrite(STDERR, "LSPHP " . PHP_VERSION . " is below the required minimum (PHP_VERSION_ID " . getenv("PHP_MIN_VERSION_ID") . ")\n"); exit(1); }'; \
 	php -r 'echo "session.upload_progress.enabled=", var_export((bool) ini_get("session.upload_progress.enabled"), true), PHP_EOL;'
 
 
 # ==========================================================================
-# cli — andrewshell/wp-ols:cli (drop-in for wordpress:cli, on LSPHP 8.4)
+# cli — ghcr.io/andrewshell/wp-ols:cli (drop-in for wordpress:cli, on LSPHP 8.5)
 # ==========================================================================
-# Forked from docker-library/wordpress cli/php8.4/alpine/Dockerfile; same
+# Forked from docker-library/wordpress cli/php8.5/alpine/Dockerfile; same
 # wp-cli version, same GPG + SHA512 verification, same entrypoint contract.
 FROM lsphp AS cli
 
@@ -117,8 +120,8 @@ RUN set -eux; \
 #       63AF 7AA1 5067 C056 16FD  DD88 A3A2 E8F2 26F0 BC06
 # uid           [ unknown] WP-CLI Releases <releases@wp-cli.org>
 ENV WORDPRESS_CLI_GPG_KEY=63AF7AA15067C05616FDDD88A3A2E8F226F0BC06
-ENV WORDPRESS_CLI_VERSION=2.12.0
-ENV WORDPRESS_CLI_SHA512=be928f6b8ca1e8dfb9d2f4b75a13aa4aee0896f8a9a0a1c45cd5d2c98605e6172e6d014dda2e27f88c98befc16c040cbb2bd1bfa121510ea5cdf5f6a30fe8832
+ENV WORDPRESS_CLI_VERSION=3.0.1
+ENV WORDPRESS_CLI_SHA512=1483f4d6e463633adf961044b8dee3d231e74a5b44351cc37705ae42d48314262bd8f026218347211fab8b515d270f678d9665b97359de90c050403c70b6b66d
 
 RUN set -eux; \
 	curl -o /usr/local/bin/wp.gpg -fL "https://github.com/wp-cli/wp-cli/releases/download/v${WORDPRESS_CLI_VERSION}/wp-cli-${WORDPRESS_CLI_VERSION}.phar.gpg"; \
@@ -152,13 +155,13 @@ CMD ["wp", "shell"]
 
 
 # ==========================================================================
-# server — andrewshell/wp-ols:latest (default target)
+# server — ghcr.io/andrewshell/wp-ols:latest (default target)
 # ==========================================================================
 FROM lsphp AS server
 
 # WordPress — kept in lockstep with the current docker-library/wordpress "latest" tag
-ENV WORDPRESS_VERSION=7.1.3
-ENV WORDPRESS_SHA1=491a78c7676b15dffcc69130c6054b8f49228a91
+ENV WORDPRESS_VERSION=7.2
+ENV WORDPRESS_SHA1=c637150bf7f49be7027514ba96cc3ff5389caf40
 
 RUN set -eux; \
 	apt-get update; \

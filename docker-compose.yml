@@ -1,14 +1,14 @@
-# Local test stack for andrewshell/wp-ols.
+# Local test stack for ghcr.io/andrewshell/wp-ols.
 #
 # Build locally first:
-#   ./build.sh --local      # produces andrewshell/wp-ols:test
+#   ./build.sh --local      # produces ghcr.io/andrewshell/wp-ols:test
 #
 # Then:
 #   docker compose up
 #   open http://localhost:8088
 #
 # To test against a published tag instead, export WP_OLS_IMAGE before `up`:
-#   WP_OLS_IMAGE=andrewshell/wp-ols:latest docker compose up
+#   WP_OLS_IMAGE=ghcr.io/andrewshell/wp-ols:latest docker compose up
 
 services:
   db:
@@ -23,7 +23,7 @@ services:
       - db_data:/var/lib/mysql
 
   wp:
-    image: ${WP_OLS_IMAGE:-andrewshell/wp-ols:test}
+    image: ${WP_OLS_IMAGE:-ghcr.io/andrewshell/wp-ols:test}
     restart: unless-stopped
     depends_on:
       - db
@@ -56,7 +56,7 @@ services:
   #   docker compose run --rm wpcli db export -
   # No `user:` override needed — www-data is uid 33 in both images.
   wpcli:
-    image: ${WP_OLS_CLI_IMAGE:-andrewshell/wp-ols:cli-test}
+    image: ${WP_OLS_CLI_IMAGE:-ghcr.io/andrewshell/wp-ols:cli-test}
     profiles: [cli]
     depends_on:
       - db

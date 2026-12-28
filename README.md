@@ -1,14 +1,14 @@
 # andrewshell/wp-ols
 
-WordPress Docker image using **OpenLiteSpeed + LSPHP 8.4** under the hood, built as
+WordPress Docker image using **OpenLiteSpeed + LSPHP 8.5** under the hood, built as
 a drop-in replacement for the [official `wordpress`](https://hub.docker.com/_/wordpress)
-image. A matching [WP-CLI image](#wp-cli-andrewshellwp-olscli) —
-`andrewshell/wp-ols:cli`, built from the same Dockerfile — replaces
+image. A matching [WP-CLI image](#wp-cli-ghcrioandrewshellwp-olscli) —
+`ghcr.io/andrewshell/wp-ols:cli`, built from the same Dockerfile — replaces
 `wordpress:cli`.
 
 ## Drop-in compatibility
 
-Everything that works against `wordpress:latest` works against `andrewshell/wp-ols`:
+Everything that works against `wordpress:latest` works against `ghcr.io/andrewshell/wp-ols`:
 
 - Same exposed port: `80`
 - Same volume: `/var/www/html`
@@ -30,7 +30,7 @@ your `docker-compose.yml`:
 ```yaml
   wordpress:
 -   image: wordpress:latest
-+   image: andrewshell/wp-ols:latest
++   image: ghcr.io/andrewshell/wp-ols:latest
 ```
 
 ## Quick start
@@ -38,7 +38,7 @@ your `docker-compose.yml`:
 A ready-to-go `docker-compose.yml` is included in this repo:
 
 ```sh
-./build.sh --local         # builds andrewshell/wp-ols:test and :cli-test
+./build.sh --local         # builds ghcr.io/andrewshell/wp-ols:test and :cli-test
 docker compose up -d
 open http://localhost:8088 # WordPress install screen
 
@@ -54,20 +54,20 @@ docker compose run --rm wpcli plugin list
 To test published tags instead of the local build:
 
 ```sh
-WP_OLS_IMAGE=andrewshell/wp-ols:latest \
-WP_OLS_CLI_IMAGE=andrewshell/wp-ols:cli \
+WP_OLS_IMAGE=ghcr.io/andrewshell/wp-ols:latest \
+WP_OLS_CLI_IMAGE=ghcr.io/andrewshell/wp-ols:cli \
   docker compose up
 ```
 
-## WP-CLI (`andrewshell/wp-ols:cli`)
+## WP-CLI (`ghcr.io/andrewshell/wp-ols:cli`)
 
-A companion image that runs [WP-CLI](https://wp-cli.org/) on the *same* LSPHP 8.4
+A companion image that runs [WP-CLI](https://wp-cli.org/) on the *same* LSPHP 8.5
 build as the web container. It's a drop-in for `wordpress:cli`, and it exists
 because the upstream CLI image is stock `php-alpine`:
 
-| | `wordpress:cli-php8.4` | `andrewshell/wp-ols:cli` |
+| | `wordpress:cli-php8.5` | `ghcr.io/andrewshell/wp-ols:cli` |
 | --- | --- | --- |
-| PHP | php:8.4-alpine | LSPHP 8.4 — same binary as the web container |
+| PHP | php:8.5-alpine | LSPHP 8.5 — same binary as the web container |
 | `redis` / `igbinary` extensions | absent | present — same as the web container |
 | Redis object cache client | Predis (userland fallback) | PhpRedis — same as the web container |
 | `www-data` uid | 82 (needs `user: "33:33"`) | 33 — matches, no override needed |
@@ -84,7 +84,7 @@ can't reach your database:
 ```yaml
 services:
   wp:
-    image: andrewshell/wp-ols:latest
+    image: ghcr.io/andrewshell/wp-ols:latest
     volumes:
       - wp_data:/var/www/html
     environment: &wpenv
@@ -94,7 +94,7 @@ services:
       WORDPRESS_DB_NAME: wordpress
 
   wpcli:
-    image: andrewshell/wp-ols:cli
+    image: ghcr.io/andrewshell/wp-ols:cli
     profiles: [cli]
     volumes:
       - wp_data:/var/www/html
@@ -135,14 +135,14 @@ subcommand; write `wp` explicitly there (e.g.
 
 ## What's different from the upstream image
 
-| Piece | Upstream `wordpress:latest` | `andrewshell/wp-ols:latest` |
+| Piece | Upstream `wordpress:latest` | `ghcr.io/andrewshell/wp-ols:latest` |
 | --- | --- | --- |
-| Base image | `php:8.4-apache` (Debian) | `debian:trixie-slim` |
+| Base image | `php:8.3-apache` (Debian) | `debian:trixie-slim` |
 | Web server | Apache 2.4 + mod_php | OpenLiteSpeed |
-| PHP runtime | mod_php 8.4 | LSPHP 8.4 (LSAPI) |
+| PHP runtime | mod_php 8.3 | LSPHP 8.5 (LSAPI) |
 | CMD | `apache2-foreground` | `ols-foreground` |
-| WordPress version | 7.1.3 | 7.1.3 |
-| WP SHA1 | `491a78c767…` | `491a78c767…` |
+| WordPress version | 7.2 | 7.2 |
+| WP SHA1 | `c637150bf7…` | `c637150bf7…` |
 | PHP extensions | bcmath, exif, gd, intl, mysqli, zip, imagick, opcache | same, **plus `redis` + `igbinary`** (for Redis object caching) |
 | opcache ini | `opcache-recommended.ini` | same four settings, same values |
 
@@ -194,7 +194,7 @@ container would silently break certificate renewal.
 
 ### PHP2Shell (CVE-2026-109618 / CVE-2026-109619)
 
-- The build fails if LSPHP is older than 8.4.27, the first fixed 8.4 release
+- The build fails if LSPHP is older than 8.5.12, the first fixed 8.5 release
   (`ARG PHP_MIN_VERSION_ID` in the `Dockerfile`). If it trips on a stale apt
   layer, rebuild with `--no-cache --pull`. `./check-lsphp.sh [--watch SECONDS]`
   reports whether LiteSpeed's repo has a build that clears it yet.
@@ -225,40 +225,46 @@ auto-updates.
 
 ```sh
 # one-time setup
-docker login
+gh auth refresh -s write:packages
+gh auth token | docker login ghcr.io -u andrewshell --password-stdin
 docker buildx create --name wp-ols --use --driver docker-container
 
 # build both images for the local arch and load them into docker
-# (andrewshell/wp-ols:test and andrewshell/wp-ols:cli-test)
+# (ghcr.io/andrewshell/wp-ols:test and ghcr.io/andrewshell/wp-ols:cli-test)
 ./build.sh --local
 
 # build just one target
-docker buildx build --load --target server --tag andrewshell/wp-ols:test .
-docker buildx build --load --target cli    --tag andrewshell/wp-ols:cli-test .
+docker buildx build --load --target server --tag ghcr.io/andrewshell/wp-ols:test .
+docker buildx build --load --target cli    --tag ghcr.io/andrewshell/wp-ols:cli-test .
 ```
 
 The full stack (WordPress + MariaDB + Redis + WP-CLI) is `docker compose up`
 from this repo — see [Quick start](#quick-start).
 
-## Publishing to Docker Hub
+## Publishing to ghcr.io
 
 Tags are derived from the versions tracked in the `Dockerfile`
 (`ENV WORDPRESS_VERSION=` and `ENV WORDPRESS_CLI_VERSION=`), so each release
 pushes six tags — three for the web image (`--target server`):
 
-- `andrewshell/wp-ols:latest`
-- `andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.1.3`
-- `andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.1.3-php8.4`
+- `ghcr.io/andrewshell/wp-ols:latest`
+- `ghcr.io/andrewshell/wp-ols:<WP_VERSION>` — e.g. `7.2`
+- `ghcr.io/andrewshell/wp-ols:<WP_VERSION>-php<PHP_VERSION>` — e.g. `7.2-php8.5`
 
 ...and three for the WP-CLI image (`--target cli`):
 
-- `andrewshell/wp-ols:cli`
-- `andrewshell/wp-ols:cli-php<PHP_VERSION>` — e.g. `cli-php8.4`
-- `andrewshell/wp-ols:cli-<CLI_VERSION>-php<PHP_VERSION>` — e.g. `cli-2.12.0-php8.4`
+- `ghcr.io/andrewshell/wp-ols:cli`
+- `ghcr.io/andrewshell/wp-ols:cli-php<PHP_VERSION>` — e.g. `cli-php8.5`
+- `ghcr.io/andrewshell/wp-ols:cli-<CLI_VERSION>-php<PHP_VERSION>` — e.g. `cli-3.0.1-php8.5`
 
 ```sh
 ./build.sh              # multi-arch (amd64+arm64), push both images
 ```
+
+A new ghcr.io package starts out private. After the first push, make it public
+under the package's settings on GitHub so it can be pulled without logging in.
+
+The old `andrewshell/wp-ols` images on Docker Hub no longer receive updates.
 
 ## WP-Cron (optional)
 
@@ -272,7 +278,7 @@ the number of seconds between runs:
 
 ```yaml
   wordpress:
-    image: andrewshell/wp-ols:latest
+    image: ghcr.io/andrewshell/wp-ols:latest
     environment:
       WORDPRESS_CRON_INTERVAL: "60"
 ```
